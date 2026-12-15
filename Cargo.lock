@@ -4189,12 +4189,16 @@ dependencies = [
 name = "tollgate"
 version = "0.1.1"
 dependencies = [
+ "reqwest 0.12.28",
+ "serde",
  "serde_json",
  "tauri",
  "tauri-build",
  "tauri-plugin-autostart",
  "tauri-plugin-single-instance",
+ "tokio",
  "tollgate-core",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

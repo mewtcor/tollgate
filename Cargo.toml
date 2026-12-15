@@ -19,6 +19,12 @@ tauri-plugin-autostart = "2"
 tauri-plugin-single-instance = "2"
 tollgate-core = { path = "crates/core" }
 serde_json = "1"
+serde = { version = "1", features = ["derive"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+tokio = { version = "1", features = ["sync"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Cryptography"] }
 
 # applies to every crate in the workspace, including the server
 [profile.release]

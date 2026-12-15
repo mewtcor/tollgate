@@ -166,12 +166,14 @@ async fn command(State(app): Shared, Path(cmd): Path<String>, body: Bytes) -> Re
             "verify" => json!(e.verify(arg(&args, "code")?).await?),
             "logout" => json!(e.logout().await),
             "devices" => json!(e.list().await?),
-            "device_action" => json!(e.apply(&arg::<String>(&args, "mac")?, &arg::<String>(&args, "action")?).await?),
+            "device_action" => json!(e.apply_with_source(&arg::<String>(&args, "mac")?, &arg::<String>(&args, "action")?, "manual").await?),
             "pause_for" => json!(e.pause_for(arg(&args, "mac")?, arg(&args, "minutes")?).await?),
             "get_schedules" => json!(e.schedules()),
             "set_schedules" => json!(e.set_schedules(arg(&args, "items")?)?),
             "get_prefs" => json!(e.prefs()),
             "set_pref" => json!(e.set_pref(&arg::<String>(&args, "key")?, args.get("value").cloned().unwrap_or(Value::Null))?),
+            "get_events" => json!(e.events(args.get("limit").and_then(Value::as_u64).unwrap_or(200) as usize)),
+            "clear_events" => json!(e.clear_events()?),
             _ => return Err(format!("Unknown command {cmd}")),
         })
     }

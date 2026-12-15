@@ -62,7 +62,7 @@ The bar at the top of the tab shows today's offline time. Tap a schedule to chan
 
 ## Keep it running in the background
 
-Timers and schedules run only while the app is running. Closing the window hides it in the system tray and keeps it running. Click the tray icon to show the window again.
+When **This PC runs schedules** is selected in Settings, timers and schedules run only while the app is running. Closing the window hides it in the system tray and keeps it running. Click the tray icon to show the window again.
 
 Right-click the tray icon for these options:
 
@@ -92,7 +92,11 @@ Tollgate saves the session in `session.txt` as plain text. Anyone who can read y
 
 ## Run it 24/7 on Linux
 
-The desktop app runs timers and schedules only while it is open. `tollgate-server` runs them all the time on an always-on Linux machine, such as an old Mac mini or a Raspberry Pi, and serves the same screen to any browser on your network. It is one file with the UI built in, and it needs no desktop.
+In local mode, the desktop app runs timers and schedules only while it is open. `tollgate-server` runs them all the time on an always-on Linux machine, such as an old Mac mini or a Raspberry Pi, and serves the same screen to any browser on your network. It is one file with the UI built in, and it needs no desktop.
+
+If you use both, move your schedules and timers to the server, then choose **Use server** under **Settings → Where schedules run** in the Windows app. The desktop app can still pause, resume and block devices manually. Its **Schedules** tab shows the Mac mini's schedules as a read-only view, with a button to open the server web app for changes. Create schedules and timed pauses in the server web app. The Windows app keeps its old schedule files but does not run them in this mode. Choose **Use this PC** only after stopping the server scheduler, or the same actions may run twice.
+
+To share device names and groups, open **Settings → Names and groups sync** in the Windows app. Enter the server's root address and web password. The server becomes the source for names and groups: changes in either app appear in the other after a refresh (normally within 15 seconds). The Windows app keeps a local copy for temporary server outages; new edits require the server to be reachable. Schedules, timers, new-device tags, and other preferences are not synced by this setting. Windows protects the saved web password with its user-account data protection. If you use a plain HTTP address, the password travels unencrypted over that network.
 
 ### Install
 
@@ -109,7 +113,7 @@ To update, run `git pull` and `./deploy/install.sh` again. Your sign-in, schedul
 ### Move over from the desktop app
 
 1. On Windows, update Tollgate to this version and open it once, so it moves your device names and groups into `prefs.json`.
-2. Quit Tollgate from the tray and turn off **Start with Windows**. If both run, both fire your schedules.
+2. Leave the Windows scheduler on until the server has the files below.
 3. Copy `session.txt`, `schedules.json`, `timers.json` and `prefs.json` from `%APPDATA%\dev.mewt.eero-widget` to the Linux machine, then:
 
 ```bash
@@ -117,6 +121,8 @@ sudo systemctl stop tollgate
 sudo install -o tollgate -g tollgate -m 600 session.txt schedules.json timers.json prefs.json /var/lib/tollgate/
 sudo systemctl start tollgate
 ```
+
+4. Verify the server has your schedules. Then choose **Use server** under **Settings → Where schedules run** in Windows. You can keep the Windows app open for manual device controls.
 
 The desktop app's **Sign out** only deletes its own `session.txt`, so the copied session keeps working.
 

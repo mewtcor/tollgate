@@ -3,14 +3,14 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
-<meta name="theme-color" content="#f4f5f7" media="(prefers-color-scheme: light)">
-<meta name="theme-color" content="#0b0d12" media="(prefers-color-scheme: dark)">
+<meta name="theme-color" content="#eff5f8" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#0c1018" media="(prefers-color-scheme: dark)">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="mobile-web-app-capable" content="yes">
 <title>Tollgate</title>
 <link rel="stylesheet" href="style.css">
 </head>
-<body>
+<body class="signed-out">
 <header class="titlebar" id="titlebar" data-tauri-drag-region hidden>
   <span class="title" data-tauri-drag-region>Tollgate</span>
   <div class="winbtns">
@@ -19,6 +19,21 @@
     <button id="close" class="icon" title="Hide to tray" aria-label="Hide to tray"><svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18"/></svg></button>
   </div>
 </header>
+
+<nav class="web-nav app-nav" aria-label="Main navigation">
+  <span class="brand">Tollgate</span>
+  <button data-do="tab" data-tab="devices">Devices</button>
+  <button data-do="tab" data-tab="schedules">Schedules</button>
+  <button data-do="tab" data-tab="activity">Activity</button>
+  <button data-do="tab" data-tab="settings">Settings</button>
+</nav>
+<nav class="side-nav app-nav" aria-label="Main navigation">
+  <span class="brand">Tollgate</span>
+  <button data-do="tab" data-tab="devices"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 9a15 15 0 0 1 20 0M5.5 12.5a10 10 0 0 1 13 0M9 16a5 5 0 0 1 6 0M12 19.5h.01"/></svg>Devices</button>
+  <button data-do="tab" data-tab="schedules"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>Schedules</button>
+  <button data-do="tab" data-tab="activity"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12h4l3-7 4 14 3-7h4"/></svg>Activity</button>
+  <button data-do="tab" data-tab="settings"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h10M18 6h2M4 12h4M12 12h8M4 18h12"/><circle cx="16" cy="6" r="2"/><circle cx="10" cy="12" r="2"/><circle cx="18" cy="18" r="2"/></svg>Settings</button>
+</nav>
 
 <main id="main">
   <section id="login" class="login" hidden>
@@ -47,35 +62,53 @@
         <button class="icon" id="refresh" aria-label="Refresh"><svg viewBox="0 0 24 24"><path d="M20 12a8 8 0 1 1-2.3-5.7M20 4v5h-5"/></svg></button>
       </div>
     </div>
-    <h1 class="h1">Home network</h1>
+    <h1 class="h1" id="home-title"><b>Home</b> <span>network</span></h1>
     <p class="sub" id="summary"></p>
     <input id="q" class="search" type="search" placeholder="Search by name, IP or maker" aria-label="Search devices" hidden>
 
+    <div id="home-today"></div>
     <div id="next"></div>
     <div id="banners"></div>
 
     <div class="chips-row">
-      <div class="chips" id="group-chips" role="tablist" aria-label="Groups"></div>
+      <div class="chips" id="group-chips" role="group" aria-label="Device groups"></div>
       <button class="link" id="select-btn">Select</button>
     </div>
     <div id="group-card"></div>
+    <div id="group-overview"></div>
     <div class="list" id="list"></div>
   </section>
 
   <!-- Schedules tab -->
   <section id="tab-schedules" class="tab" hidden>
     <div class="topline"></div>
-    <h1 class="h1">Schedules</h1>
+    <h1 class="h1"><b>Daily</b> <span>schedules</span></h1>
     <p class="sub" id="sched-sub"></p>
+    <div id="server-schedule-actions"></div>
     <div id="today"></div>
     <div id="rules" class="rules"></div>
     <button class="fab" id="add-rule"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>New schedule</button>
   </section>
 
+  <!-- Activity tab -->
+  <section id="tab-activity" class="tab" hidden>
+    <div class="topline">
+      <span class="muted" id="activity-src"></span>
+      <div class="tools">
+        <button class="icon" id="activity-refresh" aria-label="Refresh activity"><svg viewBox="0 0 24 24"><path d="M20 12a8 8 0 1 1-2.3-5.7M20 4v5h-5"/></svg></button>
+      </div>
+    </div>
+    <h1 class="h1"><b>Network</b> <span>activity</span></h1>
+    <p class="sub" id="activity-sub"></p>
+    <input id="activity-q" class="search" type="search" placeholder="Filter by device, MAC, IP or detail" aria-label="Filter activity">
+    <div class="chips" id="activity-chips" role="group" aria-label="Activity filter"></div>
+    <div id="activity-list"></div>
+  </section>
+
   <!-- Settings tab -->
   <section id="tab-settings" class="tab" hidden>
     <div class="topline"></div>
-    <h1 class="h1">Settings</h1>
+    <h1 class="h1"><b>App</b> <span>settings</span></h1>
     <div id="settings"></div>
   </section>
 </main>
@@ -83,6 +116,7 @@
 <nav class="tabbar" id="tabbar" hidden>
   <button data-tab="devices" class="on"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 9a15 15 0 0 1 20 0M5.5 12.5a10 10 0 0 1 13 0M9 16a5 5 0 0 1 6 0M12 19.5h.01"/></svg><span>Devices</span></button>
   <button data-tab="schedules"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg><span>Schedules</span></button>
+  <button data-tab="activity"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12h4l3-7 4 14 3-7h4"/></svg><span>Activity</span></button>
   <button data-tab="settings"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h10M18 6h2M4 12h4M12 12h8M4 18h12"/><circle cx="16" cy="6" r="2"/><circle cx="10" cy="12" r="2"/><circle cx="18" cy="18" r="2"/></svg><span>Settings</span></button>
 </nav>
 

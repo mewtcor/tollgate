@@ -1,5 +1,6 @@
 // Runs inside the Tauri desktop app, or in a browser served by tollgate-server, which takes the same commands over HTTP.
 const TAURI = window.__TAURI__;
+document.documentElement.dataset.platform = TAURI ? 'desktop' : 'web';
 const invoke = TAURI ? TAURI.core.invoke : async (cmd, args = {}) => {
   const r = await fetch(`api/${cmd}`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(args) });
   const v = await r.json().catch(() => null);
@@ -44,8 +45,15 @@ const svg = (k, cls = '') => `<svg viewBox="0 0 24 24" aria-hidden="true"${cls ?
 // ---------- state ----------
 let devices = [];
 let schedules = [];
+let serverSchedules = null;
+let serverScheduleError = null;
+let eventsList = null;
+let eventsError = null;
+let evFilter = 'all';
+let evQuery = '';
 let tab = 'devices';
 let gfilter = 'all';
+let statusFilter = 'all';
 let query = '';
 let selecting = false;
 let selected = new Set();
@@ -55,10 +63,11 @@ let lastOk = 0;
 let loading = false;
 let health = null;
 let pinned = false;
+let prefsSync = null;
 
 // Nicknames, groups and new-device tracking are kept by the backend (prefs.json), so every browser sees the same ones.
 // Writes go out one at a time, and only when a value changed.
-const PREF_KEYS = ['nicks', 'groups', 'seenInfo', 'known', 'unseen'];
+const PREF_KEYS = ['nicks', 'groups', 'seenInfo', 'known', 'unseen', 'desktop_scheduler_enabled'];
 const sent = {};
 let writes = Promise.resolve();
 let pendingWrites = 0;
@@ -68,7 +77,7 @@ const save = (k, v) => {
   sent[k] = j;
   pendingWrites++;
   writes = writes
-    .then(() => invoke('set_pref', { key: k, value: v ?? null }))
+    .then(() => invoke('set_pref', { key: k, value: JSON.parse(j) }))
     .catch((e) => { delete sent[k]; toast(`Could not save: ${e}`, 'err'); })
     .finally(() => pendingWrites--);
 };
@@ -77,12 +86,13 @@ let groups = {};
 let seenInfo = {};
 let known = null;
 let unseen = new Set();
+let desktopSchedulerEnabled = true;
 const withNick = (d) => ({ ...d, orig: d.name, name: nicks[d.mac] || d.name });
 
 async function loadPrefs() {
   if (pendingWrites) return;
   let p = await invoke('get_prefs');
-  if (!Object.keys(p).length) {
+  if (!Object.keys(p).length && !(TAURI && prefsSync?.configured)) {
     // first run after the move off localStorage: carry over what this window saved before
     const old = {};
     for (const k of PREF_KEYS) { try { const v = JSON.parse(localStorage.getItem(k)); if (v != null) old[k] = v; } catch {} }
@@ -95,6 +105,7 @@ async function loadPrefs() {
   seenInfo = obj(p.seenInfo);
   known = Array.isArray(p.known) && p.known.length ? new Set(p.known) : null;
   unseen = new Set(Array.isArray(p.unseen) ? p.unseen : []);
+  desktopSchedulerEnabled = p.desktop_scheduler_enabled !== false;
   for (const k of PREF_KEYS) sent[k] = JSON.stringify(p[k] ?? null);
 }
 
@@ -154,6 +165,7 @@ function statusText(d) {
   const st = state(d);
   if (st === 'blocked') return 'Blocked';
   if (st === 'paused') {
+    if (TAURI && !desktopSchedulerEnabled) return 'Paused';
     if (d.resume_at) return `Paused · back at ${t12(hhmm(new Date(d.resume_at * 1000)))}`;
     const nx = schedules.filter((s) => s.mac === d.mac && s.action === 'unpause' && s.enabled !== false).map((s) => [minsUntil(s), s]).sort((a, b) => a[0] - b[0])[0];
     return nx && nx[0] < 1440 ? `Paused · back at ${t12(nx[1].time)}` : 'Paused';
@@ -269,9 +281,16 @@ async function refresh(manual = false) {
   loading = true;
   if (manual) $('#refresh').classList.add('spin');
   try {
+    if (TAURI) prefsSync = await invoke('prefs_sync_status');
     await loadPrefs();
+    if (TAURI) prefsSync = await invoke('prefs_sync_status');
+    if (TAURI && !desktopSchedulerEnabled) {
+      await loadServerSchedules();
+      prefsSync = await invoke('prefs_sync_status');
+    }
     devices = (await invoke('devices')).map(withNick);
     detectNew(devices);
+    if (tab === 'activity') await loadEvents();
     markUpdated();
     if (!TAURI) health = await fetch('api/health').then((r) => r.json()).catch(() => null);
     render();
@@ -283,6 +302,27 @@ async function refresh(manual = false) {
   } finally {
     loading = false;
     setTimeout(() => $('#refresh').classList.remove('spin'), 800);
+  }
+}
+
+async function loadServerSchedules() {
+  try {
+    serverSchedules = linkLegacy(await invoke('get_server_schedules'));
+    serverScheduleError = null;
+  } catch (e) {
+    serverSchedules = null;
+    serverScheduleError = String(e);
+  }
+}
+
+async function loadEvents() {
+  try {
+    const cmd = TAURI && !desktopSchedulerEnabled ? 'get_server_events' : 'get_events';
+    eventsList = await invoke(cmd, { limit: 300 });
+    eventsError = null;
+  } catch (e) {
+    eventsList = null;
+    eventsError = String(e);
   }
 }
 
@@ -348,24 +388,29 @@ function render() {
   if ($('#login').hidden === false) return;
   document.querySelectorAll('.tab').forEach((t) => { t.hidden = t.id !== `tab-${tab}`; });
   document.querySelectorAll('#tabbar button').forEach((b) => { b.classList.toggle('on', b.dataset.tab === tab); b.setAttribute('aria-current', b.dataset.tab === tab ? 'page' : 'false'); });
+  document.querySelectorAll('.app-nav button').forEach((b) => { b.classList.toggle('on', b.dataset.tab === tab); b.setAttribute('aria-current', b.dataset.tab === tab ? 'page' : 'false'); });
   $('#tabbar').hidden = selecting;
   if (tab === 'devices') renderDevices();
   if (tab === 'schedules') renderSchedules();
+  if (tab === 'activity') renderActivity();
   if (tab === 'settings') renderSettings();
   renderSelbar();
   if (sheet && sheet.live && !document.activeElement?.closest('#sheet input, #sheet select')) renderSheet();
 }
 
 function renderDevices() {
+  put('#home-title', TAURI ? '<b>Home</b> <span>network</span>' : '<b>Today</b> <span>at home</span>');
   const on = devices.filter((d) => state(d) === 'online').length;
   const paused = devices.filter((d) => d.paused && !d.blocked).length;
   const blocked = devices.filter((d) => d.blocked).length;
   const off = devices.filter((d) => state(d) === 'offline').length;
-  put('#summary', [`${on} online`, paused && `${paused} paused`, blocked && `${blocked} blocked`, off && `${off} offline`].filter(Boolean).join(' · ') || 'No devices yet');
+  const totals = { online: on, paused, blocked, offline: off };
+  put('#summary', TAURI ? Object.entries(totals).map(([kind, count]) => `<button type="button" class="summary-stat ${kind}" data-do="status-filter" data-status="${kind}" aria-label="Show ${count} ${kind} device${count === 1 ? '' : 's'}" aria-pressed="${statusFilter === kind}"><b>${count}</b> ${kind}</button>`).join('') : ([`${on} online`, paused && `${paused} paused`, blocked && `${blocked} blocked`, off && `${off} offline`].filter(Boolean).join(' · ') || 'No devices yet'));
+  put('#home-today', !TAURI && schedules.length ? todayTimeline(true) : '');
 
   // next schedule
   const next = schedules.filter((s) => s.enabled !== false).map((s) => [minsUntil(s), s]).sort((a, b) => a[0] - b[0])[0];
-  if (next && next[0] < Infinity) {
+  if ((!TAURI || desktopSchedulerEnabled) && next && next[0] < Infinity) {
     const r = ruleById(next[1].rule);
     const verb = ACTION_LABEL[next[1].action].toLowerCase();
     const who = `${r ? whoShort(r) : nameOf(next[1].mac)} at ${t12(next[1].time)}`;
@@ -383,8 +428,8 @@ function renderDevices() {
   // group chips
   if (gfilter !== 'all' && !groups[gfilter]) gfilter = 'all';
   const names = Object.keys(groups).sort();
-  put('#group-chips', `<button class="chip ${gfilter === 'all' ? 'on' : ''}" role="tab" aria-selected="${gfilter === 'all'}" data-do="filter" data-g="all">All · ${devices.length}</button>` +
-    names.map((n) => `<button class="chip ${gfilter === n ? 'on' : ''}" role="tab" aria-selected="${gfilter === n}" data-do="filter" data-g="${esc(n)}">${esc(n)} · ${groups[n].length}</button>`).join('') +
+  put('#group-chips', `<button class="chip ${gfilter === 'all' && statusFilter === 'all' ? 'on' : ''}" aria-pressed="${gfilter === 'all' && statusFilter === 'all'}" data-do="filter" data-g="all">All · ${devices.length}</button>` +
+    names.map((n) => `<button class="chip ${gfilter === n && statusFilter === 'all' ? 'on' : ''}" aria-pressed="${gfilter === n && statusFilter === 'all'}" data-do="filter" data-g="${esc(n)}">${esc(n)} · ${groups[n].length}</button>`).join('') +
     `<button class="chip add" data-do="new-group">+ Group</button>`);
   $('#select-btn').textContent = selecting ? 'Done' : 'Select';
 
@@ -393,24 +438,32 @@ function renderDevices() {
     const members = groups[gfilter].map(byMac).filter(Boolean);
     const gOn = members.filter((d) => state(d) === 'online').length;
     const gPaused = members.filter((d) => d.paused && !d.blocked).length;
-    const gr = rulesOf(schedules).filter((r) => r.group === gfilter && r.enabled);
+    const gr = TAURI && !desktopSchedulerEnabled ? [] : rulesOf(schedules).filter((r) => r.group === gfilter && r.enabled);
     const facts = [`${gOn} online`, gPaused && `${gPaused} paused`, gr[0] && `${ruleTitle(gr[0])} at ${t12(gr[0].start)}`].filter(Boolean).join(' · ');
     const dis = members.length ? '' : 'disabled';
     put('#group-card', `<div class="card gcard">
       <div class="gcard-head"><div><h2>${esc(gfilter)}</h2><p>${esc(facts)}</p></div><button class="icon round" data-do="edit-group" data-g="${esc(gfilter)}" aria-label="Edit ${esc(gfilter)}">${svg('edit')}</button></div>
       <div class="grid2"><button class="btn block primary" data-do="group-act" data-a="pause" ${dis}>${svg('pause')}Pause all</button><button class="btn block" data-do="group-act" data-a="unpause" ${dis}>${svg('play')}Resume all</button></div>
-      <div class="inline">Pause all for <button class="btn sm" data-do="group-for" data-min="30" ${dis}>30 min</button><button class="btn sm" data-do="group-for" data-min="60" ${dis}>1 h</button><button class="btn sm" data-do="group-for" data-min="120" ${dis}>2 h</button></div>
+      ${TAURI && !desktopSchedulerEnabled ? '' : `<div class="inline">Pause all for <button class="btn sm" data-do="group-for" data-min="30" ${dis}>30 min</button><button class="btn sm" data-do="group-for" data-min="60" ${dis}>1 h</button><button class="btn sm" data-do="group-for" data-min="120" ${dis}>2 h</button></div>`}
     </div>`);
   } else put('#group-card', '');
+
+  put('#group-overview', !TAURI && gfilter === 'all' ? names.map((n) => {
+    const members = groups[n].map(byMac).filter(Boolean);
+    const online = members.filter((d) => state(d) === 'online').length;
+    const dis = members.length ? '' : 'disabled';
+    return `<div class="card overview-group"><button class="overview-group-name" data-do="filter" data-g="${esc(n)}">${svg('people')}<span><b>${esc(n)}</b><small>${members.length} device${members.length === 1 ? '' : 's'} · ${online} online</small></span>${svg('chev', 'chev')}</button><div class="overview-group-actions"><button class="btn primary" data-do="overview-group-act" data-g="${esc(n)}" ${dis}>${svg('pause')}Pause all</button><button class="btn" data-do="overview-group-for" data-g="${esc(n)}" data-min="60" ${dis}>1 hour</button></div></div>`;
+  }).join('') : '');
 
   // list
   const q = query.toLowerCase();
   const rank = { online: 0, paused: 1, blocked: 2, offline: 3 };
   const inGroup = gfilter === 'all' ? null : new Set(groups[gfilter]);
   const shown = devices
-    .filter((d) => (!inGroup || inGroup.has(d.mac)) && (!q || `${d.name} ${d.orig} ${d.ip} ${d.maker} ${d.mac}`.toLowerCase().includes(q)))
+    .filter((d) => (!inGroup || inGroup.has(d.mac)) && (statusFilter === 'all' || state(d) === statusFilter) && (!q || `${d.name} ${d.orig} ${d.ip} ${d.maker} ${d.mac}`.toLowerCase().includes(q)))
     .sort((a, b) => (unseen.has(b.mac) - unseen.has(a.mac)) || rank[state(a)] - rank[state(b)] || a.name.localeCompare(b.name));
-  put('#list', shown.length ? shown.map(row).join('') : `<p class="empty">${q ? 'No devices match.' : inGroup ? 'No devices in this group yet. Tap the pencil to add some.' : 'No devices found.'}</p>`);
+  const filterNote = statusFilter === 'all' ? '' : `<div class="filter-note"><span>Showing ${statusFilter} devices${q ? ` · ${shown.length} of ${totals[statusFilter]}` : ` · ${shown.length}`}</span><button type="button" class="link" data-do="clear-status">Clear filter</button></div>`;
+  put('#list', filterNote + (shown.length ? `<div class="table-head"><span>Device</span><span>Status</span><span>Group</span><span>Action</span></div>${shown.map(row).join('')}` : `<p class="empty">${q ? 'No devices match this search.' : statusFilter !== 'all' ? `No ${statusFilter} devices right now.` : inGroup ? 'No devices in this group yet. Tap the pencil to add some.' : 'No devices found.'}</p>`));
 }
 
 function row(d) {
@@ -423,9 +476,11 @@ function row(d) {
     else if (d.paused) btn = `<button class="btn resume" data-do="act" data-mac="${esc(d.mac)}" data-a="unpause" ${dis}>Resume</button>`;
     else btn = `<button class="btn" data-do="act" data-mac="${esc(d.mac)}" data-a="pause" ${dis}>Pause</button>`;
   }
+  const membership = Object.keys(groups).filter((n) => groups[n].includes(d.mac));
   return `<div class="row ${st}${sel ? ' sel' : ''}" data-row="${esc(d.mac)}">
     ${selecting ? `<input type="checkbox" class="pick" data-do="pick" data-mac="${esc(d.mac)}" aria-label="Select ${esc(d.name)}" ${sel ? 'checked' : ''}>` : ''}
-    <button class="open" data-do="${selecting ? 'pick' : 'open'}" data-mac="${esc(d.mac)}">${devIcon(d)}<span class="dev-txt"><span class="dev-name">${esc(d.name)}${unseen.has(d.mac) ? '<span class="newtag">New</span>' : ''}</span><span class="status ${st}">${esc(statusText(d))}</span></span></button>
+    <button class="open" data-do="${selecting ? 'pick' : 'open'}" data-mac="${esc(d.mac)}">${devIcon(d)}<span class="dev-txt"><span class="dev-name">${esc(d.name)}${unseen.has(d.mac) ? '<span class="newtag">New</span>' : ''}</span><span class="status mobile-status ${st}">${esc(statusText(d))}</span></span></button>
+    <span class="status row-status ${st}">${esc(statusText(d))}</span><span class="row-group">${membership.length ? membership.map((n) => `<span class="group-tag">${esc(n)}</span>`).join('') : '—'}</span>
     ${btn}</div>`;
 }
 
@@ -436,16 +491,13 @@ function renderSelbar() {
   const dis = n ? '' : 'disabled';
   put('#selbar', `<div class="top"><span>${n ? `${n} selected` : 'Tap devices to select them'}</span><button class="link" data-do="select-done">Done</button></div>
     <div class="acts"><button class="btn primary" data-do="sel-act" data-a="pause" ${dis}>Pause</button><button class="btn" data-do="sel-act" data-a="unpause" ${dis}>Resume</button>
-    <button class="btn" data-do="sel-for" data-min="30" ${dis}>30 min</button><button class="btn" data-do="sel-for" data-min="60" ${dis}>1 h</button><button class="btn" data-do="sel-for" data-min="120" ${dis}>2 h</button>
+    ${TAURI && !desktopSchedulerEnabled ? '' : `<button class="btn" data-do="sel-for" data-min="30" ${dis}>30 min</button><button class="btn" data-do="sel-for" data-min="60" ${dis}>1 h</button><button class="btn" data-do="sel-for" data-min="120" ${dis}>2 h</button>`}
     <button class="btn" data-do="sel-group" ${dis}>Add to group</button><button class="btn danger" data-do="sel-act" data-a="block" ${dis}>Block</button><button class="btn" data-do="sel-act" data-a="unblock" ${dis}>Unblock</button></div>`);
 }
 
-function renderSchedules() {
-  const rules = rulesOf(schedules);
-  const live = rules.filter((r) => r.enabled).length;
-  put('#sched-sub', TAURI ? 'They run while this app is open.' : 'They run on the server, even when your phone is off.');
-
-  // today's timeline
+function todayTimeline(home = false, items = schedules) {
+  const rules = rulesOf(items);
+  if (!rules.length) return '';
   const now = new Date();
   const today = now.getDay();
   const yday = (today + 6) % 7;
@@ -461,29 +513,145 @@ function renderSchedules() {
     } else if (inDays(r.days, today)) bars.push([s, s + 6, c]);
   });
   const pct = (m) => (m / 14.4).toFixed(2);
-  put('#today', rules.length ? `<div class="card today"><div class="today-head"><h2>Today, ${DAY_LONG[today]}</h2><span>${live} of ${rules.length} on</span></div>
+  const live = rules.filter((r) => r.enabled).length;
+  return `<div class="card today${home ? ' home-today' : ''}"><div class="today-head"><h2>${home ? 'Today’s plan' : `Today, ${DAY_LONG[today]}`}</h2><span>${live} of ${rules.length} schedules on</span></div>
     <div class="bar" role="img" aria-label="Today's schedules on a 24 hour line">${bars.map(([a, b, c]) => `<i style="left:${pct(a)}%;width:${pct(b - a)}%;background:${c}"></i>`).join('')}<span class="now" style="left:${pct(now.getHours() * 60 + now.getMinutes())}%"></span></div>
-    <div class="ticks"><span>12 am</span><span>6 am</span><span>12 pm</span><span>6 pm</span><span>12 am</span></div></div>` : '');
+    <div class="ticks"><span>12 am</span><span>6 am</span><span>12 pm</span><span>6 pm</span><span>12 am</span></div></div>`;
+}
 
-  put('#rules', rules.length ? rules.map((r, i) => `<div class="card rule${r.enabled ? '' : ' off'}">
-      <button class="open" data-do="edit-rule" data-id="${esc(r.id)}"><span class="dot" style="background:${r.enabled ? RULE_COLORS[i % RULE_COLORS.length] : 'var(--field)'}"></span>
-      <span><span class="time">${esc(ruleTime(r))}</span><span class="name" style="display:block">${esc(ruleTitle(r))}</span><span class="who" style="display:block">${esc(whoLong(r))} · ${esc(daysLabel(r.days))}${r.enabled ? '' : ' · Off'}</span></span></button>
-      <button class="switch" role="switch" aria-checked="${r.enabled}" aria-label="${esc(ruleTitle(r))}" data-do="toggle-rule" data-id="${esc(r.id)}"></button></div>`).join('')
+function scheduleCard(r, i, readOnly = false) {
+  const body = `<span class="dot" style="background:${r.enabled ? RULE_COLORS[i % RULE_COLORS.length] : 'var(--field)'}"></span>
+      <span><span class="time">${esc(ruleTime(r))}</span><span class="name" style="display:block">${esc(ruleTitle(r))}</span><span class="who" style="display:block">${esc(whoLong(r))} · ${esc(daysLabel(r.days))}${r.enabled ? '' : ' · Off'}</span></span>`;
+  return `<div class="card rule${r.enabled ? '' : ' off'}">${readOnly
+    ? `<div class="open">${body}</div><span class="schedule-state" data-enabled="${r.enabled}">${r.enabled ? 'On' : 'Off'}</span>`
+    : `<button class="open" data-do="edit-rule" data-id="${esc(r.id)}">${body}</button><button class="switch" role="switch" aria-checked="${r.enabled}" aria-label="${esc(ruleTitle(r))}" data-do="toggle-rule" data-id="${esc(r.id)}"></button>`}</div>`;
+}
+
+function renderSchedules() {
+  if (TAURI && !desktopSchedulerEnabled) {
+    const connected = !!prefsSync?.configured;
+    const rules = rulesOf(serverSchedules || []);
+    put('#sched-sub', 'Schedules run on the Mac mini, even when this PC is off.');
+    put('#server-schedule-actions', `<div class="server-schedule-bar"><span>${serverScheduleError ? 'Mac mini schedules unavailable' : serverSchedules ? `${rules.length} schedule${rules.length === 1 ? '' : 's'} on the Mac mini` : 'Loading Mac mini schedules…'}</span><div>${connected ? '<button class="btn" data-do="server-schedule-refresh">Refresh</button><button class="btn primary" data-do="server-web">Open web app to edit</button>' : '<button class="btn primary" data-do="tab" data-tab="settings">Connect in Settings</button>'}</div></div>`);
+    put('#today', !serverScheduleError && serverSchedules ? todayTimeline(false, serverSchedules) : '');
+    put('#rules', serverScheduleError ? `<div class="card empty">${esc(serverScheduleError)}<br>Use Refresh to try again.</div>`
+      : serverSchedules === null ? '<div class="card empty">Loading schedules from the Mac mini…</div>'
+      : rules.length ? rules.map((r, i) => scheduleCard(r, i, true)).join('')
+      : '<div class="card empty">No schedules on the Mac mini yet. Open the web app to create one.</div>');
+    $('#add-rule').hidden = true;
+    return;
+  }
+  put('#server-schedule-actions', '');
+  $('#add-rule').hidden = false;
+  const rules = rulesOf(schedules);
+  put('#sched-sub', TAURI ? 'They run while this app is open.' : 'They run on the server, even when your phone is off.');
+  put('#today', todayTimeline());
+
+  put('#rules', rules.length ? rules.map((r, i) => scheduleCard(r, i)).join('')
     : `<div class="card empty">No schedules yet. Use <b>New schedule</b> to take devices offline at set times, like bedtime or homework.</div>`);
+}
+
+const EV_LABEL = {
+  new_device: 'New device joined',
+  connected: 'Connected',
+  disconnected: 'Disconnected',
+  ip_changed: 'IP changed',
+  name_changed: 'Name changed',
+  paused: 'Paused',
+  unpaused: 'Resumed',
+  blocked: 'Blocked',
+  unblocked: 'Unblocked',
+};
+const evDayKey = (ts) => {
+  const d = new Date(ts * 1000);
+  const now = new Date();
+  const same = (a, b) => a.getFullYear() === b.getFullYear() && a.getMonth() === b.getMonth() && a.getDate() === b.getDate();
+  if (same(d, now)) return 'Today';
+  const y = new Date(now);
+  y.setDate(now.getDate() - 1);
+  if (same(d, y)) return 'Yesterday';
+  return d.toLocaleDateString(undefined, { weekday: 'short', day: 'numeric', month: 'short' });
+};
+const evTime = (ts) => new Date(ts * 1000).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+
+function renderActivity() {
+  const fromServer = TAURI && !desktopSchedulerEnabled;
+  put('#activity-src', fromServer ? 'Mac mini 24/7 log' : (TAURI ? 'Local PC log' : 'Server 24/7 log'));
+  put('#activity-sub', 'Tracks new MACs, random MACs, connects, IP/name changes, and pauses.');
+  const filters = [
+    ['all', 'All'],
+    ['suspicious', 'New & Random MAC'],
+    ['conn', 'Connections'],
+    ['control', 'Pauses & Schedules'],
+  ];
+  put('#activity-chips', filters.map(([k, lbl]) => `<button class="chip ${evFilter === k ? 'on' : ''}" aria-pressed="${evFilter === k}" data-do="ev-filter" data-f="${k}">${lbl}</button>`).join(''));
+  if (eventsError) {
+    put('#activity-list', `<div class="card empty">${esc(eventsError)}</div>`);
+    return;
+  }
+  if (eventsList === null) {
+    put('#activity-list', '<div class="card empty">Loading activity…</div>');
+    return;
+  }
+  const q = evQuery.trim().toLowerCase();
+  const list = eventsList.filter((ev) => {
+    if (evFilter === 'suspicious' && !(ev.kind === 'new_device' || ev.is_private || ev.is_guest || ev.kind === 'name_changed')) return false;
+    if (evFilter === 'conn' && !(ev.kind === 'connected' || ev.kind === 'disconnected' || ev.kind === 'ip_changed')) return false;
+    if (evFilter === 'control' && !(ev.kind === 'paused' || ev.kind === 'unpaused' || ev.kind === 'blocked' || ev.kind === 'unblocked')) return false;
+    if (!q) return true;
+    const displayName = (nameOf(ev.mac) || ev.name || '').toLowerCase();
+    return displayName.includes(q) || ev.mac.toLowerCase().includes(q) || (ev.detail || '').toLowerCase().includes(q) || (EV_LABEL[ev.kind] || ev.kind).toLowerCase().includes(q);
+  });
+  if (!list.length) {
+    put('#activity-list', `<div class="card empty">${eventsList.length ? 'No events match this filter.' : 'No events recorded yet. Activity appears here as devices join, disconnect, or change state.'}</div>`);
+    return;
+  }
+  const byDay = new Map();
+  for (const ev of list) {
+    const k = evDayKey(ev.ts);
+    if (!byDay.has(k)) byDay.set(k, []);
+    byDay.get(k).push(ev);
+  }
+  const html = [...byDay.entries()].map(([day, items]) => `<div class="sect"><h2 class="lbl">${esc(day)}</h2><div class="card ev-group">${items.map((ev) => {
+    const label = EV_LABEL[ev.kind] || ev.kind;
+    const who = nameOf(ev.mac) || ev.name || ev.mac;
+    const badges = (ev.is_private ? '<span class="ev-badge warn">Random MAC</span>' : '') + (ev.is_guest ? '<span class="ev-badge">Guest</span>' : '');
+    return `<button type="button" class="ev-row" data-do="ev-open" data-mac="${esc(ev.mac)}">
+      <i class="ev-dot ${esc(ev.kind)}"></i>
+      <span class="ev-main">
+        <span class="ev-top"><b>${esc(who)}</b>${badges}<span class="ev-kind">${esc(label)}</span></span>
+        <span class="ev-meta">${esc(ev.detail ? `${ev.detail} · ${ev.mac}` : ev.mac)}</span>
+      </span>
+      <span class="ev-time">${esc(evTime(ev.ts))}</span>
+    </button>`;
+  }).join('')}</div></div>`).join('');
+  put('#activity-list', html);
 }
 
 function renderSettings() {
   const names = Object.keys(groups).sort();
   const server = TAURI
-    ? `<div class="card mrow">${svg('server')}<span class="grow"><span>Desktop app</span><span class="hint">Schedules run while this app is open</span></span></div>`
+    ? `<div class="card mrow">${svg('server')}<span class="grow"><span>${desktopSchedulerEnabled ? 'This PC runs schedules' : 'Server runs schedules'}</span><span class="hint">${desktopSchedulerEnabled ? 'Turn this off if the server also runs them' : 'Local schedules and timers are off. Manual device controls still work.'}</span></span><button class="btn sm" data-do="scheduler-toggle">${desktopSchedulerEnabled ? 'Use server' : 'Use this PC'}</button></div><p class="small">Run schedules on only one machine. Turn on this PC only after stopping the server scheduler.</p>`
     : health
       ? `<div class="card mrow">${svg('server')}<span class="grow"><span>Running at ${esc(location.host)}</span><span class="hint">Version ${esc(health.version)} · ${health.signed_in ? 'signed in to eero' : 'not signed in'}</span></span><span class="health ${health.ok ? '' : 'warn'}">${health.ok ? 'Healthy' : 'Check it'}</span></div>`
       : `<div class="card mrow">${svg('server')}<span class="grow"><span>Tollgate server</span><span class="hint">Checking…</span></span></div>`;
-  let theme = 'system';
-  try { theme = localStorage.getItem('theme') || 'system'; } catch {}
-  const seg = ['system', 'light', 'dark'].map((t) => `<button aria-pressed="${theme === t}" data-do="theme" data-t="${t}">${t[0].toUpperCase() + t.slice(1)}</button>`).join('');
+  let theme = 'default';
+  try { theme = localStorage.getItem('theme') || 'default'; } catch {}
+  const seg = ['default', 'system', 'light', 'dark'].map((t) => `<button aria-pressed="${theme === t}" data-do="theme" data-t="${t}">${t[0].toUpperCase() + t.slice(1)}</button>`).join('');
   put('#settings', `
     <div class="sect"><h2 class="lbl">${TAURI ? 'Where schedules run' : 'Tollgate server'}</h2>${server}</div>
+    ${TAURI ? `<div class="sect"><h2 class="lbl">Names and groups sync</h2>
+      <div class="card sync-card">
+        <p>${prefsSync?.configured ? `Mac mini: ${esc(prefsSync.url)}` : 'Connect this PC to the Mac mini to share device names and groups with the web app.'}</p>
+        ${prefsSync?.configured ? `<p class="${prefsSync.error ? 'sync-error' : 'sync-ok'}">${prefsSync.error ? `Sync offline: ${esc(prefsSync.error)}` : 'Connected · names and groups sync every 15 seconds'}</p>` : ''}
+        <form data-form="prefs-sync" class="sync-form">
+          <label class="field"><span>Server address</span><input name="url" type="url" value="${esc(prefsSync?.url || 'http://192.168.4.20:8790/')}" required></label>
+          <label class="field"><span>Server password</span><input name="password" type="password" autocomplete="off" required></label>
+          <p class="sync-warning">LAN HTTP sends the server password unencrypted across your home network.</p>
+          <button class="btn primary" type="submit">${prefsSync?.configured ? 'Update connection' : 'Connect to server'}</button>
+          ${prefsSync?.configured ? '<button class="btn" type="button" data-do="sync-disconnect">Disconnect</button>' : ''}
+        </form>
+      </div></div>` : ''}
     <div class="sect"><h2 class="lbl">Groups</h2><div class="menu">
       ${names.map((n) => `<button class="mrow" data-do="edit-group" data-g="${esc(n)}">${svg('people')}<span class="grow">${esc(n)}</span><span class="val">${groups[n].length}</span>${svg('chev', 'chev')}</button>`).join('')}
       <button class="mrow" data-do="new-group">${svg('plus')}<span class="grow">New group</span></button></div></div>
@@ -498,6 +666,7 @@ function renderSettings() {
 // ---------- sheets ----------
 function openSheet(s) {
   sheet = s;
+  document.body.classList.add('sheet-open');
   $('#scrim').hidden = false;
   $('#sheet').hidden = false;
   renderSheet();
@@ -506,6 +675,7 @@ function openSheet(s) {
 }
 function closeSheet() {
   sheet = null;
+  document.body.classList.remove('sheet-open');
   $('#scrim').hidden = true;
   $('#sheet').hidden = true;
   $('#sheet').innerHTML = '';
@@ -527,7 +697,8 @@ function sheetDevice() {
   const st = state(d);
   const dis = busy.has(d.mac) ? 'disabled' : '';
   const names = Object.keys(groups).sort();
-  const rules = rulesOf(schedules).filter((r) => r.macs.includes(d.mac));
+  const localTimed = !TAURI || desktopSchedulerEnabled;
+  const rules = localTimed ? rulesOf(schedules).filter((r) => r.macs.includes(d.mac)) : [];
   const title = sheet.renaming
     ? `<form class="namebox" data-form="rename"><input name="nick" maxlength="40" value="${esc(d.name)}" aria-label="Device name" autofocus><button class="btn primary">Save</button></form>`
     : `<h2 id="sheet-title" style="display:flex;align-items:center;gap:4px">${esc(d.name)}<button class="icon" data-do="rename" aria-label="Rename">${svg('edit')}</button></h2>`;
@@ -538,18 +709,18 @@ function sheetDevice() {
   const until = minsTo7();
   return `<div class="sheet-head">${devIcon(d, true)}<div class="grow">${title}<p class="status ${st}">${esc(statusText(d))}</p></div>${closeBtn}</div>
     ${primary}
-    ${st === 'blocked' ? '' : `<div class="field"><span class="flabel">Pause for</span><div class="grid4">
+    ${st === 'blocked' || !localTimed ? '' : `<div class="field"><span class="flabel">Pause for</span><div class="grid4">
       <button class="btn block" data-do="for" data-min="30" ${dis}>30 min</button><button class="btn block" data-do="for" data-min="60" ${dis}>1 h</button>
       <button class="btn block" data-do="for" data-min="120" ${dis}>2 h</button><button class="btn block" data-do="for" data-min="${until}" ${dis}>Until 7 am</button></div></div>`}
     <div class="field"><span class="flabel">Groups</span><div class="gtoggles">
       ${names.map((n) => `<button class="chip" aria-pressed="${groups[n].includes(d.mac)}" data-do="toggle-member" data-g="${esc(n)}">${esc(n)}</button>`).join('')}
       <button class="chip add" data-do="new-group" data-with="${esc(d.mac)}">+ New group</button></div></div>
     <div class="box">
-      <button class="mrow" data-do="dev-schedules">${svg('clock')}<span class="grow"><span>Schedules</span><span class="hint">${rules.length ? esc(rules.map(ruleTitle).join(', ')) : 'None yet. Tap to add one.'}</span></span>${svg('chev', 'chev')}</button>
+      <button class="mrow" data-do="dev-schedules">${svg('clock')}<span class="grow"><span>Schedules</span><span class="hint">${!localTimed ? 'Manage in the server web app' : rules.length ? esc(rules.map(ruleTitle).join(', ')) : 'None yet. Tap to add one.'}</span></span>${svg('chev', 'chev')}</button>
     </div>
     <dl class="facts">
-      <div><dt>IP address</dt><dd>${esc(d.ip || '–')}</dd></div><div><dt>Connection</dt><dd>${d.wired ? 'Wired' : 'Wi-Fi'}</dd></div>
-      <div><dt>Maker</dt><dd>${esc(d.maker || 'Unknown')}</dd></div><div><dt>MAC</dt><dd>${esc(d.mac)}</dd></div>
+      <div><dt>IP address</dt><dd>${esc(d.ip || '–')}</dd></div><div><dt>Connection</dt><dd>${d.wired ? 'Wired' : (d.is_guest ? 'Guest Wi-Fi' : 'Wi-Fi')}${d.node ? ` · ${esc(d.node)}` : ''}</dd></div>
+      <div><dt>Maker</dt><dd>${esc(d.maker || 'Unknown')}</dd></div><div><dt>MAC</dt><dd>${esc(d.mac)}${d.is_private ? ' <span class="ev-badge warn">Random MAC</span>' : ''}</dd></div>
       ${nicks[d.mac] ? `<div><dt>Name on eero</dt><dd>${esc(d.orig)}</dd></div>` : ''}
     </dl>
     ${st === 'blocked' ? '' : `<button class="btn block danger" data-do="block" data-mac="${esc(d.mac)}" ${dis}>${svg('block')}Block from network</button>
@@ -567,7 +738,7 @@ function sheetReview() {
   const what = old ? movable(old) : [];
   const oldName = old && (nicks[old] || seenInfo[old]?.name || old);
   return `<div class="bar-head"><span class="eyebrow">New device · ${list.indexOf(d) + 1} of ${list.length}</span>${closeBtn}</div>
-    <div class="sheet-head">${devIcon(d, true)}<div class="grow"><h2 id="sheet-title">${esc(d.name)}</h2><p class="muted">${esc([d.maker, d.ip, d.connected ? 'online now' : 'offline'].filter(Boolean).join(' · '))}</p></div></div>
+    <div class="sheet-head">${devIcon(d, true)}<div class="grow"><h2 id="sheet-title">${esc(d.name)}${d.is_private ? ' <span class="ev-badge warn">Random MAC</span>' : ''}${d.is_guest ? ' <span class="ev-badge">Guest</span>' : ''}</h2><p class="muted">${esc([d.maker, d.ip, d.node, d.connected ? 'online now' : 'offline'].filter(Boolean).join(' · '))}</p></div></div>
     ${old && what.length ? `<div class="suggest"><div><b>Is this ${esc(oldName)}?</b><p class="muted" style="margin-top:4px;font-size:14px">${esc(oldName)} isn’t on the network any more and looks the same. Devices sometimes get a new address after a reset.</p></div>
       <div class="what"><b>We’ll move over:</b>${what.map((w) => `<span>• ${esc(w)}</span>`).join('')}</div>
       <button class="btn block primary" data-do="review-same" data-old="${esc(old)}">Yes, it’s the same device</button></div>
@@ -631,14 +802,45 @@ async function saveDraft() {
   if (await replaceRule(rule.id, rule)) { closeSheet(); toast('Schedule saved'); }
 }
 
+function groupPickerDevices() {
+  const filter = sheet.deviceFilter || 'all';
+  const q = (sheet.deviceQuery || '').toLowerCase();
+  return devices
+    .filter((d) => (filter === 'all' || filter === 'selected' && sheet.draft.members.has(d.mac) || state(d) === filter)
+      && (!q || `${d.name} ${d.orig} ${d.ip} ${d.maker} ${d.mac}`.toLowerCase().includes(q)))
+    .sort((a, b) => (sheet.draft.members.has(b.mac) - sheet.draft.members.has(a.mac)) || a.name.localeCompare(b.name));
+}
+function groupPickerRows(devs) {
+  return devs.map((d) => `<label><input type="checkbox" data-do="group-member" data-mac="${esc(d.mac)}" ${sheet.draft.members.has(d.mac) ? 'checked' : ''}>${esc(d.name)}<span class="status ${state(d)}">${esc(state(d))}</span></label>`).join('') || '<p class="empty">No devices match this filter.</p>';
+}
+function updateGroupPicker() {
+  if (!sheet || sheet.type !== 'group') return;
+  const devs = groupPickerDevices();
+  const list = $('#group-device-list');
+  if (list) list.innerHTML = groupPickerRows(devs);
+  const results = $('#group-results');
+  if (results) results.textContent = `${devs.length} of ${devices.length} devices shown`;
+  const picked = $('#group-picked');
+  if (picked) picked.textContent = `Devices · ${sheet.draft.members.size} picked`;
+  $('#sheet').querySelectorAll('[data-do="group-filter"]').forEach((b) => {
+    b.setAttribute('aria-pressed', (sheet.deviceFilter || 'all') === b.dataset.status);
+    if (b.dataset.status === 'selected') b.textContent = `Selected · ${sheet.draft.members.size}`;
+  });
+}
 function sheetGroup() {
   const g = sheet.draft;
-  const devs = [...devices].sort((a, b) => (g.members.has(b.mac) - g.members.has(a.mac)) || a.name.localeCompare(b.name));
+  const filter = sheet.deviceFilter || 'all';
+  const filters = ['all', 'online', 'paused', 'blocked', 'offline', 'selected'];
+  const counts = Object.fromEntries(filters.map((kind) => [kind, kind === 'all' ? devices.length : kind === 'selected' ? g.members.size : devices.filter((d) => state(d) === kind).length]));
+  const devs = groupPickerDevices();
   return `<div class="bar-head"><button class="link muted" data-do="close">Cancel</button><h2 id="sheet-title">${sheet.name ? 'Edit group' : 'New group'}</h2><button class="link" data-do="group-save">Save</button></div>
     <label class="field"><span>Name</span><input data-gbind="name" maxlength="24" placeholder="Kids, TVs…" value="${esc(g.name)}" ${sheet.name ? '' : 'autofocus'}></label>
-    <div class="field"><span class="flabel">Devices · ${g.members.size} picked</span><div class="box checks">
-      ${devs.map((d) => `<label><input type="checkbox" data-do="group-member" data-mac="${esc(d.mac)}" ${g.members.has(d.mac) ? 'checked' : ''}>${esc(d.name)}<span class="status ${state(d)}">${esc(state(d))}</span></label>`).join('') || '<p class="empty">No devices yet.</p>'}
-    </div></div>
+    <div class="field"><span class="flabel" id="group-picked">Devices · ${g.members.size} picked</span>
+      <input class="input" type="search" data-gsearch placeholder="Search devices" aria-label="Search devices" value="${esc(sheet.deviceQuery || '')}">
+      <div class="group-picker-filters" role="group" aria-label="Filter devices">${filters.map((kind) => `<button type="button" class="chip" data-do="group-filter" data-status="${kind}" aria-pressed="${filter === kind}">${kind[0].toUpperCase() + kind.slice(1)} · ${counts[kind]}</button>`).join('')}</div>
+      <p class="group-picker-results" id="group-results">${devs.length} of ${devices.length} devices shown</p>
+      <div class="box checks group-picker-list" id="group-device-list">${groupPickerRows(devs)}</div>
+    </div>
     ${sheet.name ? '<button class="btn block danger" data-do="group-delete">Delete group</button><p class="small">Its schedules stay, as schedules for each device.</p>' : ''}`;
 }
 function saveGroup() {
@@ -684,7 +886,13 @@ function sheetMove() {
 
 // ---------- events ----------
 const DO = {
-  tab: (b) => { tab = b.dataset.tab; selecting = false; selected.clear(); render(); $('#main').scrollTop = 0; },
+  tab: async (b) => { tab = b.dataset.tab; selecting = false; selected.clear(); render(); $('#main').scrollTop = 0; if (tab === 'activity') { await loadEvents(); render(); } },
+  'ev-filter': (b) => { evFilter = b.dataset.f; render(); },
+  'ev-open': (b) => {
+    const mac = b.dataset.mac;
+    if (byMac(mac)) openSheet({ type: 'device', mac });
+    else toast(`Device ${mac} is no longer in the eero list`);
+  },
   close: closeSheet,
   open: (b) => openSheet({ type: 'device', mac: b.dataset.mac }),
   act: async (b) => {
@@ -692,7 +900,7 @@ const DO = {
     await act([mac], a);
   },
   block: async (b) => { if (confirmed(b)) await act([b.dataset.mac], 'block'); },
-  for: async (b) => { await pauseFor([sheet.mac], Number(b.dataset.min)); },
+  for: async (b) => { if (TAURI && !desktopSchedulerEnabled) return toast('Use the server web app for timed pauses', 'err'); await pauseFor([sheet.mac], Number(b.dataset.min)); },
   rename: () => { sheet.renaming = true; renderSheet(); $('#sheet input')?.select(); },
   'toggle-member': (b) => {
     const g = b.dataset.g;
@@ -708,7 +916,7 @@ const DO = {
     closeSheet();
     tab = 'schedules';
     render();
-    if (!schedules.some((s) => s.mac === mac)) openSheet({ type: 'rule', id: null, draft: { ...draftFrom(null), target: `m:${mac}` } });
+    if ((!TAURI || desktopSchedulerEnabled) && !schedules.some((s) => s.mac === mac)) openSheet({ type: 'rule', id: null, draft: { ...draftFrom(null), target: `m:${mac}` } });
   },
   review: () => openSheet({ type: 'review' }),
   'review-ok': () => { ack(sheet.mac); sheet.renaming = false; sheet.mac = null; render(); renderSheet(); },
@@ -716,9 +924,14 @@ const DO = {
   'review-rename': () => { sheet.renaming = true; renderSheet(); $('#sheet input')?.select(); },
   'review-same': (b) => { const mac = sheet.mac; if (moveSettings(b.dataset.old, mac)) { sheet.mac = null; renderSheet(); } },
   seed: () => { known = new Set(devices.map((d) => d.mac)); unseen.clear(); persist(); render(); toast('All current devices are marked as known'); },
-  filter: (b) => { gfilter = b.dataset.g; render(); },
+  filter: (b) => { gfilter = b.dataset.g; statusFilter = 'all'; selecting = false; selected.clear(); render(); },
+  'status-filter': (b) => { statusFilter = statusFilter === b.dataset.status ? 'all' : b.dataset.status; gfilter = 'all'; selecting = false; selected.clear(); render(); },
+  'clear-status': () => { statusFilter = 'all'; selecting = false; selected.clear(); render(); },
+  'group-filter': (b) => { sheet.deviceFilter = b.dataset.status; updateGroupPicker(); },
   'group-act': (b) => act(groups[gfilter].filter(byMac), b.dataset.a),
-  'group-for': (b) => pauseFor(groups[gfilter].filter(byMac), Number(b.dataset.min)),
+  'group-for': (b) => TAURI && !desktopSchedulerEnabled ? toast('Use the server web app for timed pauses', 'err') : pauseFor(groups[gfilter].filter(byMac), Number(b.dataset.min)),
+  'overview-group-act': (b) => act(groups[b.dataset.g].filter(byMac), 'pause'),
+  'overview-group-for': (b) => pauseFor(groups[b.dataset.g].filter(byMac), Number(b.dataset.min)),
   'new-group': (b) => {
     const members = new Set(b.dataset.sel ? selected : b.dataset.with ? [b.dataset.with] : []);
     openSheet({ type: 'group', name: null, fromSelection: !!b.dataset.sel, draft: { name: '', members } });
@@ -752,22 +965,48 @@ const DO = {
     render();
   },
   'sel-act': async (b) => { if (b.dataset.a === 'block' && !confirmed(b)) return; if (await act([...selected], b.dataset.a)) { selecting = false; selected.clear(); render(); } },
-  'sel-for': async (b) => { if (await pauseFor([...selected], Number(b.dataset.min))) { selecting = false; selected.clear(); render(); } },
+  'sel-for': async (b) => { if (TAURI && !desktopSchedulerEnabled) return toast('Use the server web app for timed pauses', 'err'); if (await pauseFor([...selected], Number(b.dataset.min))) { selecting = false; selected.clear(); render(); } },
   'sel-group': () => openSheet({ type: 'pickgroup' }),
-  'edit-rule': (b) => { const r = ruleById(b.dataset.id); if (r) openSheet({ type: 'rule', id: r.id, draft: draftFrom(r) }); },
-  'toggle-rule': (b) => { const r = ruleById(b.dataset.id); if (r) replaceRule(r.id, { ...r, enabled: !r.enabled }); },
+  'edit-rule': (b) => { if (TAURI && !desktopSchedulerEnabled) return; const r = ruleById(b.dataset.id); if (r) openSheet({ type: 'rule', id: r.id, draft: draftFrom(r) }); },
+  'toggle-rule': (b) => { if (TAURI && !desktopSchedulerEnabled) return; const r = ruleById(b.dataset.id); if (r) replaceRule(r.id, { ...r, enabled: !r.enabled }); },
   'rule-day': (b) => { const d = Number(b.dataset.d); const r = sheet.draft; r.days = r.days.includes(d) ? r.days.filter((x) => x !== d) : [...r.days, d].sort(); renderSheet(); },
   'rule-preset': (b) => { sheet.draft.days = b.dataset.p.split(',').map(Number); renderSheet(); },
   'rule-kind': (b) => { sheet.draft.range = !!b.dataset.range; renderSheet(); },
   'rule-save': saveDraft,
   'rule-delete': async (b) => { if (!confirmed(b)) return; if (await replaceRule(sheet.id, null)) { closeSheet(); toast('Schedule deleted'); } },
+  'server-schedule-refresh': async () => { await loadServerSchedules(); render(); },
+  'server-web': async () => { try { await invoke('open_server_web_app'); } catch (e) { toast(String(e), 'err'); } },
   move: (b) => openSheet({ type: 'move', from: '', to: b.dataset.to || '' }),
   'move-go': () => { if (moveSettings(sheet.from, sheet.to)) closeSheet(); },
   theme: (b) => {
     const t = b.dataset.t;
-    try { t === 'system' ? localStorage.removeItem('theme') : localStorage.setItem('theme', t); } catch {}
+    try { t === 'default' ? localStorage.removeItem('theme') : localStorage.setItem('theme', t); } catch {}
     applyTheme();
     render();
+  },
+  'scheduler-toggle': async (b) => {
+    if (!desktopSchedulerEnabled && !confirmed(b)) return;
+    const enabled = !desktopSchedulerEnabled;
+    try {
+      await writes;
+      await invoke('set_pref', { key: 'desktop_scheduler_enabled', value: enabled });
+      sent.desktop_scheduler_enabled = JSON.stringify(enabled);
+      desktopSchedulerEnabled = enabled;
+      if (!enabled) { serverSchedules = null; await loadServerSchedules(); }
+      render();
+      toast(enabled ? 'This PC now runs schedules and timers' : 'This PC no longer runs schedules and timers');
+    } catch (e) { toast(`Could not change scheduler: ${e}`, 'err'); }
+  },
+  'sync-disconnect': async () => {
+    try {
+      await writes;
+      await invoke('disconnect_prefs_sync');
+      prefsSync = await invoke('prefs_sync_status');
+      serverSchedules = null;
+      serverScheduleError = 'Connect to the Mac mini in Settings first';
+      render();
+      toast('Names and groups now stay on this PC');
+    } catch (e) { toast(`Could not disconnect: ${e}`, 'err'); }
   },
   pin: async () => { pinned = !pinned; await win.setAlwaysOnTop(pinned); $('#pin').setAttribute('aria-pressed', pinned); render(); },
   logout: async (b) => { if (!confirmed(b)) return; await invoke('logout'); devices = []; showLogin(); },
@@ -783,7 +1022,16 @@ document.addEventListener('click', (e) => {
   const fn = DO[b.dataset.do];
   if (!fn) return;
   if (b.tagName === 'INPUT' && b.type === 'checkbox' && b.dataset.do === 'pick') { DO.pick(b); return; }
-  if (b.dataset.do === 'group-member') { const m = b.dataset.mac; b.checked ? sheet.draft.members.add(m) : sheet.draft.members.delete(m); const l = $('#sheet .flabel'); if (l) l.textContent = `Devices · ${sheet.draft.members.size} picked`; return; }
+  if (b.dataset.do === 'group-member') {
+    const m = b.dataset.mac;
+    b.checked ? sheet.draft.members.add(m) : sheet.draft.members.delete(m);
+    const picked = $('#group-picked');
+    if (picked) picked.textContent = `Devices · ${sheet.draft.members.size} picked`;
+    const selectedFilter = $('#sheet [data-do="group-filter"][data-status="selected"]');
+    if (selectedFilter) selectedFilter.textContent = `Selected · ${sheet.draft.members.size}`;
+    if (sheet.deviceFilter === 'selected') updateGroupPicker();
+    return;
+  }
   e.preventDefault();
   fn(b);
 });
@@ -823,12 +1071,26 @@ document.addEventListener('input', (e) => {
     if (k !== 'name') { const s = $('#rule-summary'); if (s) { const html = sheetRule(); const m = html.match(/<div class="note" id="rule-summary">([\s\S]*?)<\/div>/); if (m) s.innerHTML = m[1]; } }
   }
   if (t.dataset.gbind) sheet.draft[t.dataset.gbind] = t.value;
+  if ('gsearch' in t.dataset) { sheet.deviceQuery = t.value.trim(); updateGroupPicker(); }
   if (t.dataset.mbind) { sheet[t.dataset.mbind] = t.value; renderSheet(); }
 });
 document.addEventListener('submit', (e) => {
   const f = e.target.closest('[data-form]');
   if (!f) return;
   e.preventDefault();
+  if (f.dataset.form === 'prefs-sync') {
+    const url = f.elements.url.value.trim();
+    const password = f.elements.password.value;
+    const button = f.querySelector('[type="submit"]');
+    button.disabled = true;
+    invoke('configure_prefs_sync', { url, password }).then(async () => {
+      f.elements.password.value = '';
+      prefsSync = await invoke('prefs_sync_status');
+      await refresh(true);
+      toast('Connected to Mac mini; names and groups are shared');
+    }).catch((err) => { toast(`Could not connect: ${err}`, 'err'); button.disabled = false; });
+    return;
+  }
   const v = f.nick.value.trim();
   const d = byMac(sheet.mac);
   if (!d) return;
@@ -853,12 +1115,15 @@ $('#search-btn').onclick = () => {
   if (!q.hidden) q.focus(); else { q.value = ''; query = ''; render(); }
 };
 $('#q').oninput = (e) => { query = e.target.value; render(); };
+$('#activity-q').oninput = (e) => { evQuery = e.target.value; render(); };
+$('#activity-refresh').onclick = async () => { $('#activity-refresh').classList.add('spin'); await loadEvents(); render(); setTimeout(() => $('#activity-refresh').classList.remove('spin'), 800); };
 $('#refresh').onclick = () => refresh(true);
 $('#add-rule').onclick = () => openSheet({ type: 'rule', id: null, draft: draftFrom(null) });
 
 // ---------- login and start ----------
 function showLogin() {
   closeSheet();
+  document.body.classList.add('signed-out');
   document.querySelectorAll('.tab').forEach((t) => { t.hidden = true; });
   $('#tabbar').hidden = true;
   $('#selbar').hidden = true;
@@ -868,8 +1133,11 @@ function showLogin() {
   $('#login-err').textContent = '';
 }
 async function showDash() {
+  document.body.classList.remove('signed-out');
   $('#login').hidden = true;
   lastHtml = {};
+  await loadPrefs();
+  if (TAURI) prefsSync = await invoke('prefs_sync_status');
   schedules = linkLegacy(await invoke('get_schedules'));
   render();
   await refresh(true);
@@ -895,11 +1163,14 @@ $('#f-code').onsubmit = async (e) => {
 };
 
 function applyTheme() {
-  let t = null;
-  try { t = localStorage.getItem('theme'); } catch {}
-  if (t === 'light' || t === 'dark') document.documentElement.dataset.theme = t; else delete document.documentElement.dataset.theme;
+  let t = 'default';
+  try { t = localStorage.getItem('theme') || 'default'; } catch {}
+  document.documentElement.dataset.theme = t === 'system'
+    ? (matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light')
+    : t === 'light' || t === 'dark' ? t : TAURI ? 'dark' : 'light';
 }
 applyTheme();
+matchMedia('(prefers-color-scheme: dark)').addEventListener('change', applyTheme);
 
 if (win) {
   $('#titlebar').hidden = false;
