@@ -89,9 +89,14 @@ impl PrefsSync {
 
     pub async fn configure(&self, url: String, password: String) -> Result<(), String> {
         let url = normalize_url(&url)?;
-        if password.is_empty() { return Err("Enter the server password".into()); }
         let mut inner = self.inner.lock().await;
-        let config = Config { url, password: protect(password.as_bytes())? };
+        // A blank password keeps the saved one, so switching address doesn't need it retyped.
+        let password = match (password.is_empty(), &inner.config) {
+            (false, _) => protect(password.as_bytes())?,
+            (true, Some(saved)) => saved.password.clone(),
+            (true, None) => return Err("Enter the server password".into()),
+        };
+        let config = Config { url, password };
         self.get_remote(&config).await?;
         if let Some(parent) = self.path.parent() { fs::create_dir_all(parent).map_err(|e| e.to_string())?; }
         let bytes = serde_json::to_vec(&config).map_err(|e| e.to_string())?;
@@ -210,6 +215,7 @@ mod tests {
     #[test]
     fn server_url_must_be_a_root_without_credentials() {
         assert_eq!(normalize_url("http://192.168.4.20:8790").unwrap(), "http://192.168.4.20:8790/");
+        assert_eq!(normalize_url("https://adpc-macmini.taila1cfba.ts.net/").unwrap(), "https://adpc-macmini.taila1cfba.ts.net/");
         assert!(normalize_url("http://user:password@192.168.4.20:8790/").is_err());
         assert!(normalize_url("http://192.168.4.20:8790/other").is_err());
     }

@@ -628,8 +628,21 @@ function renderActivity() {
   put('#activity-list', html);
 }
 
+// Known ways to reach the Mac mini server; the address field still accepts any other URL.
+const SERVER_ROUTES = [
+  { label: 'Tailscale (anywhere)', url: 'https://adpc-macmini.taila1cfba.ts.net/' },
+  { label: 'Home Wi-Fi only', url: 'http://192.168.4.20:8790/' },
+];
+// Keeps the route buttons and the plain-HTTP warning in step with the address field.
+function syncRouteState(form) {
+  const url = form.elements.url.value.trim();
+  form.querySelectorAll('[data-do="sync-route"]').forEach((b) => b.setAttribute('aria-pressed', String(b.dataset.url === url)));
+  form.querySelector('.sync-warning').hidden = !url.startsWith('http:');
+}
+
 function renderSettings() {
   const names = Object.keys(groups).sort();
+  const syncUrl = prefsSync?.url || SERVER_ROUTES[1].url;
   const server = TAURI
     ? `<div class="card mrow">${svg('server')}<span class="grow"><span>${desktopSchedulerEnabled ? 'This PC runs schedules' : 'Server runs schedules'}</span><span class="hint">${desktopSchedulerEnabled ? 'Turn this off if the server also runs them' : 'Local schedules and timers are off. Manual device controls still work.'}</span></span><button class="btn sm" data-do="scheduler-toggle">${desktopSchedulerEnabled ? 'Use server' : 'Use this PC'}</button></div><p class="small">Run schedules on only one machine. Turn on this PC only after stopping the server scheduler.</p>`
     : health
@@ -645,9 +658,10 @@ function renderSettings() {
         <p>${prefsSync?.configured ? `Mac mini: ${esc(prefsSync.url)}` : 'Connect this PC to the Mac mini to share device names and groups with the web app.'}</p>
         ${prefsSync?.configured ? `<p class="${prefsSync.error ? 'sync-error' : 'sync-ok'}">${prefsSync.error ? `Sync offline: ${esc(prefsSync.error)}` : 'Connected · names and groups sync every 15 seconds'}</p>` : ''}
         <form data-form="prefs-sync" class="sync-form">
-          <label class="field"><span>Server address</span><input name="url" type="url" value="${esc(prefsSync?.url || 'http://192.168.4.20:8790/')}" required></label>
-          <label class="field"><span>Server password</span><input name="password" type="password" autocomplete="off" required></label>
-          <p class="sync-warning">LAN HTTP sends the server password unencrypted across your home network.</p>
+          <div class="field"><span>Connect through</span><div class="seg" role="group" aria-label="Connect through">${SERVER_ROUTES.map((r) => `<button type="button" aria-pressed="${syncUrl === r.url}" data-do="sync-route" data-url="${esc(r.url)}">${esc(r.label)}</button>`).join('')}</div></div>
+          <label class="field"><span>Server address</span><input name="url" type="url" value="${esc(syncUrl)}" required></label>
+          <label class="field"><span>Server password</span><input name="password" type="password" autocomplete="off" ${prefsSync?.configured ? 'placeholder="Saved. Leave blank to keep it."' : 'required'}></label>
+          <p class="sync-warning"${syncUrl.startsWith('http:') ? '' : ' hidden'}>LAN HTTP sends the server password unencrypted across your home network.</p>
           <button class="btn primary" type="submit">${prefsSync?.configured ? 'Update connection' : 'Connect to server'}</button>
           ${prefsSync?.configured ? '<button class="btn" type="button" data-do="sync-disconnect">Disconnect</button>' : ''}
         </form>
@@ -997,6 +1011,11 @@ const DO = {
       toast(enabled ? 'This PC now runs schedules and timers' : 'This PC no longer runs schedules and timers');
     } catch (e) { toast(`Could not change scheduler: ${e}`, 'err'); }
   },
+  'sync-route': (b) => {
+    const form = b.closest('form');
+    form.elements.url.value = b.dataset.url;
+    syncRouteState(form);
+  },
   'sync-disconnect': async () => {
     try {
       await writes;
@@ -1063,6 +1082,7 @@ document.addEventListener('contextmenu', (e) => { if (e.target.closest('.row[dat
 // form fields inside sheets keep their values in the sheet's draft
 document.addEventListener('input', (e) => {
   const t = e.target;
+  if (t.name === 'url' && t.form?.dataset.form === 'prefs-sync') { syncRouteState(t.form); return; }
   if (!sheet) return;
   if (t.dataset.bind) {
     const r = sheet.draft;
