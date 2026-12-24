@@ -27,7 +27,9 @@ The device list appears and refreshes every 15 seconds. The app stays signed in 
 
 ## Find your way around
 
-Tollgate has three tabs at the bottom: **Devices**, **Schedules** and **Settings**. On a wide screen, panels open in the middle of the window; on a phone they slide up from the bottom.
+Tollgate has four tabs: **Devices**, **Schedules**, **Activity**, and **Settings** (in a sidebar on desktop, top bar in a wide browser, or floating bar on a phone). On wide screens, device and editor panels dock on the right; on a phone they slide up from the bottom.
+
+In the Windows desktop app's **Devices** view, clicking the **Online**, **Paused**, **Blocked**, or **Offline** stat cards at the top filters the device list. Click the active card again or **Clear filter** to reset it.
 
 ## Pause or block a device
 
@@ -44,7 +46,7 @@ To find a device, tap the search icon at the top of the **Devices** tab.
 
 ## Use groups
 
-Groups are chips above the device list, such as **Kids** or **TVs**. Tap a group to show only its devices, with **Pause all**, **Resume all** and a quick timer for the whole group. Tap **+ Group** to make one, and the pencil on a group to rename it, change its devices, or delete it. Groups are stored by Tollgate only.
+Groups are chips above the device list, such as **Kids** or **TVs**. Tap a group to show only its devices, with **Pause all**, **Resume all** and a quick timer for the whole group. Tap **+ Group** to make one, and the pencil on a group to rename it, change its devices, or delete it. Inside **Edit group**, you can search and filter by status or **Selected** without changing your current picks. Groups are stored by Tollgate only.
 
 To act on devices that are not in a group, press and hold a device, or tap **Select**. Tick the devices you want, then use the bar at the bottom: **Pause**, **Resume**, a timer, **Add to group**, **Block** or **Unblock**.
 
@@ -84,9 +86,24 @@ When a device reconnects under a new entry, its schedules, name and groups stay 
 
 Tollgate identifies a device by its MAC address, so a change of IP address does not affect it. It cannot stop someone who changes or copies a MAC address. Phones and Windows 11 can use a private Wi-Fi address that changes when the network is forgotten and joined again. To avoid this, turn off the private address for your home Wi-Fi on your children's devices. Then lock that setting with Screen Time on iPhone or Family Link on Android.
 
+## Activity log
+
+The **Activity** tab keeps a timeline of network events: new devices joining, randomized/private MAC addresses, Guest Wi-Fi joins, connects and disconnects, IP or name changes, and pauses or blocks. You can search by device, MAC, IP, or detail, or filter by **All**, **New & Random MAC**, **Connections**, and **Pauses & Schedules**. Clicking any event opens that device's panel.
+
+When the Windows app is connected to a Linux server in server mode, **Activity** reads the server's 24/7 log automatically.
+
+## Themes and appearance
+
+Tollgate includes two switchable themes:
+
+- **Boreal** (default): Alpine Sky & Seafoam Emerald with frosted glass chrome and a light default.
+- **Classic**: Tollgate's original Slate & Indigo look (dark default on Windows desktop, light on the web).
+
+Each theme supports **Default**, **System**, **Light**, and **Dark** color modes under **Settings → Appearance**. On desktop and wide web screens, you can also toggle between **Boreal** and **Classic** in one click from the theme button in the navigation bar.
+
 ## Where the app stores data
 
-Your sign-in session, schedules, timers, and device names, groups and new-device tags are in `%APPDATA%\dev.mewt.eero-widget` (`session.txt`, `schedules.json`, `timers.json`, `prefs.json`). Delete `session.txt` there to sign out by hand. Earlier versions kept names, groups and new-device tags inside the window; the first start of this version moves them into `prefs.json`.
+Your sign-in session, schedules, timers, activity log, and device names, groups and new-device tags are in `%APPDATA%\dev.mewt.eero-widget` (`session.txt`, `schedules.json`, `timers.json`, `events.json`, `prefs.json`, and `prefs-sync.json` for the DPAPI-protected server sync config). Delete `session.txt` there to sign out by hand. Earlier versions kept names, groups and new-device tags inside the window; the first start of this version moves them into `prefs.json`.
 
 Tollgate saves the session in `session.txt` as plain text. Anyone who can read your Windows user profile can use it to act on your eero account. Tap **Sign out** on the **Settings** tab to delete it when you stop using the app.
 
@@ -96,7 +113,7 @@ In local mode, the desktop app runs timers and schedules only while it is open. 
 
 If you use both, move your schedules and timers to the server, then choose **Use server** under **Settings → Where schedules run** in the Windows app. The desktop app can still pause, resume and block devices manually. Its **Schedules** tab shows the Mac mini's schedules as a read-only view, with a button to open the server web app for changes. Create schedules and timed pauses in the server web app. The Windows app keeps its old schedule files but does not run them in this mode. Choose **Use this PC** only after stopping the server scheduler, or the same actions may run twice.
 
-To share device names and groups, open **Settings → Names and groups sync** in the Windows app. Enter the server's root address and web password. The server becomes the source for names and groups: changes in either app appear in the other after a refresh (normally within 15 seconds). The Windows app keeps a local copy for temporary server outages; new edits require the server to be reachable. Schedules, timers, new-device tags, and other preferences are not synced by this setting. Windows protects the saved web password with its user-account data protection. If you use a plain HTTP address, the password travels unencrypted over that network.
+To share device names and groups, open **Settings → Names and groups sync** in the Windows app. Pick a route under **Connect through** (such as Tailscale HTTPS or Home Wi-Fi LAN) or enter any server root URL and your web password; leaving the password blank on an existing connection reuses the saved password. The server becomes the source for names and groups: changes in either app appear in the other after a refresh (normally within 15 seconds). The Windows app keeps a local copy for temporary server outages; new edits require the server to be reachable. Schedules, timers, new-device tags, and other preferences are not synced by this setting. Windows protects the saved web password with its user-account data protection. If you use a plain HTTP address, the password travels unencrypted over that network.
 
 ### Install
 
