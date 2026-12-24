@@ -648,9 +648,10 @@ function renderSettings() {
     : health
       ? `<div class="card mrow">${svg('server')}<span class="grow"><span>Running at ${esc(location.host)}</span><span class="hint">Version ${esc(health.version)} · ${health.signed_in ? 'signed in to eero' : 'not signed in'}</span></span><span class="health ${health.ok ? '' : 'warn'}">${health.ok ? 'Healthy' : 'Check it'}</span></div>`
       : `<div class="card mrow">${svg('server')}<span class="grow"><span>Tollgate server</span><span class="hint">Checking…</span></span></div>`;
-  let theme = 'default';
-  try { theme = localStorage.getItem('theme') || 'default'; } catch {}
-  const seg = ['default', 'system', 'light', 'dark'].map((t) => `<button aria-pressed="${theme === t}" data-do="theme" data-t="${t}">${t[0].toUpperCase() + t.slice(1)}</button>`).join('');
+  const { style: themeStyle, mode: themeMode } = getThemeState();
+  const activeTheme = THEMES.find((t) => t.id === themeStyle) || THEMES[0];
+  const styleSeg = THEMES.map((t) => `<button type="button" aria-pressed="${themeStyle === t.id}" data-do="theme-style" data-style="${t.id}">${esc(t.name)}</button>`).join('');
+  const modeSeg = ['default', 'system', 'light', 'dark'].map((m) => `<button type="button" aria-pressed="${themeMode === m}" data-do="theme" data-t="${m}">${m[0].toUpperCase() + m.slice(1)}</button>`).join('');
   put('#settings', `
     <div class="sect"><h2 class="lbl">${TAURI ? 'Where schedules run' : 'Tollgate server'}</h2>${server}</div>
     ${TAURI ? `<div class="sect"><h2 class="lbl">Names and groups sync</h2>
@@ -672,7 +673,11 @@ function renderSettings() {
     <div class="sect"><h2 class="lbl">Devices</h2><div class="menu">
       <button class="mrow" data-do="move">${svg('swap')}<span class="grow"><span>Move settings to a new address</span><span class="hint">For a device that came back as a new one</span></span>${svg('chev', 'chev')}</button>
       <button class="mrow" data-do="seed">${svg('check')}<span class="grow"><span>Mark all devices as known</span><span class="hint">${unseen.size ? `${unseen.size} waiting for review` : 'New devices get flagged when they join'}</span></span></button></div></div>
-    <div class="sect"><h2 class="lbl">Appearance</h2><div class="seg" role="group" aria-label="Theme">${seg}</div></div>
+    <div class="sect"><h2 class="lbl">Appearance</h2>
+      <div class="card appearance-card">
+        <div class="field"><span>Theme</span><div class="seg" role="group" aria-label="Theme">${styleSeg}</div><p class="appearance-hint">${esc(activeTheme.hint)}</p></div>
+        <div class="field"><span>Color mode</span><div class="seg" role="group" aria-label="Color mode">${modeSeg}</div></div>
+      </div></div>
     ${win ? `<div class="sect"><h2 class="lbl">Window</h2><div class="menu"><div class="mrow"><span class="grow">Keep on top</span><button class="switch" role="switch" aria-checked="${pinned}" aria-label="Keep on top" data-do="pin"></button></div></div></div>` : ''}
     <div class="sect"><h2 class="lbl">eero account</h2><div class="menu"><button class="mrow bad" data-do="logout">Sign out</button></div></div>`);
 }
@@ -992,11 +997,15 @@ const DO = {
   'server-web': async () => { try { await invoke('open_server_web_app'); } catch (e) { toast(String(e), 'err'); } },
   move: (b) => openSheet({ type: 'move', from: '', to: b.dataset.to || '' }),
   'move-go': () => { if (moveSettings(sheet.from, sheet.to)) closeSheet(); },
-  theme: (b) => {
-    const t = b.dataset.t;
-    try { t === 'default' ? localStorage.removeItem('theme') : localStorage.setItem('theme', t); } catch {}
-    applyTheme();
+  theme: (b) => { setTheme({ mode: b.dataset.t }); render(); },
+  'theme-style': (b) => { setTheme({ style: b.dataset.style }); render(); },
+  'cycle-style': () => {
+    const cur = getThemeState().style;
+    const idx = THEMES.findIndex((t) => t.id === cur);
+    const next = THEMES[(idx + 1) % THEMES.length];
+    setTheme({ style: next.id });
     render();
+    toast(`Theme: ${next.name}`);
   },
   'scheduler-toggle': async (b) => {
     if (!desktopSchedulerEnabled && !confirmed(b)) return;
@@ -1182,13 +1191,51 @@ $('#f-code').onsubmit = async (e) => {
   } catch (x) { $('#login-err').textContent = String(x); }
 };
 
-function applyTheme() {
-  let t = 'default';
-  try { t = localStorage.getItem('theme') || 'default'; } catch {}
-  document.documentElement.dataset.theme = t === 'system'
-    ? (matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light')
-    : t === 'light' || t === 'dark' ? t : TAURI ? 'dark' : 'light';
+// ---------- themes ----------
+const THEMES = [
+  { id: 'boreal', name: 'Boreal', hint: 'Alpine Sky & Seafoam Emerald · light default', defaultMode: () => 'light', meta: { light: '#eff5f8', dark: '#0c1018' } },
+  { id: 'classic', name: 'Classic', hint: 'Original Slate & Indigo', defaultMode: () => (TAURI ? 'dark' : 'light'), meta: { light: '#f4f5f7', dark: '#0b0d12' } },
+];
+const THEME_MODES = ['default', 'system', 'light', 'dark'];
+
+function getThemeState() {
+  let style = 'boreal';
+  let mode = 'default';
+  try {
+    const savedStyle = localStorage.getItem('themeStyle');
+    if (THEMES.some((t) => t.id === savedStyle)) style = savedStyle;
+    const savedMode = localStorage.getItem('theme');
+    if (THEME_MODES.includes(savedMode)) mode = savedMode;
+  } catch {}
+  return { style, mode };
 }
+
+function setTheme({ style, mode } = {}) {
+  try {
+    if (style !== undefined && THEMES.some((t) => t.id === style)) {
+      style === 'boreal' ? localStorage.removeItem('themeStyle') : localStorage.setItem('themeStyle', style);
+    }
+    if (mode !== undefined && THEME_MODES.includes(mode)) {
+      mode === 'default' ? localStorage.removeItem('theme') : localStorage.setItem('theme', mode);
+    }
+  } catch {}
+  return applyTheme();
+}
+
+function applyTheme() {
+  const { style, mode } = getThemeState();
+  const def = THEMES.find((t) => t.id === style) || THEMES[0];
+  const resolved = mode === 'system'
+    ? (matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light')
+    : mode === 'light' || mode === 'dark' ? mode : def.defaultMode();
+  document.documentElement.dataset.style = def.id;
+  document.documentElement.dataset.theme = resolved;
+  document.querySelectorAll('[data-theme-label]').forEach((el) => { el.textContent = def.name; });
+  const metaColor = def.meta[resolved];
+  if (metaColor) document.querySelectorAll('meta[name="theme-color"]').forEach((m) => m.setAttribute('content', metaColor));
+  return { style: def.id, mode, resolved };
+}
+window.TollgateTheme = { THEMES, get: getThemeState, set: setTheme, apply: applyTheme };
 applyTheme();
 matchMedia('(prefers-color-scheme: dark)').addEventListener('change', applyTheme);
 
